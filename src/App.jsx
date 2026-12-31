@@ -17,6 +17,7 @@ import {
 export default function App() {
   const [products, setProducts] = useState([]);
   const [invoices, setInvoices] = useState([]);
+  const [syncError, setSyncError] = useState("");
 
   // حقول إضافة منتج جديد
   const [name, setName] = useState("");
@@ -24,6 +25,7 @@ export default function App() {
   const [costPrice, setCostPrice] = useState("");
   const [sellPrice, setSellPrice] = useState("");
   const [stock, setStock] = useState("");
+  const [addingProduct, setAddingProduct] = useState(false);
 
   // حالة تعديل منتج قائم
   const [editingProductId, setEditingProductId] = useState(null);
@@ -43,52 +45,83 @@ export default function App() {
   // 1. الاستماع اللحظي للمنتجات في المخزون
   useEffect(() => {
     const q = query(collection(db, "products"), orderBy("createdAt", "desc"));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const items = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data()
-      }));
-      setProducts(items);
-    });
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        setSyncError("");
+        const items = snapshot.docs.map((d) => ({
+          id: d.id,
+          ...d.data()
+        }));
+        setProducts(items);
+      },
+      (error) => {
+        console.error("خطأ في قراءة المنتجات:", error);
+        setSyncError("تعذر مزامنة المنتجات مع Firestore. راجع الإعدادات والصلاحيات.");
+      }
+    );
     return () => unsubscribe();
   }, []);
 
   // 2. الاستماع اللحظي للفواتير المسجلة
   useEffect(() => {
     const q = query(collection(db, "invoices"), orderBy("createdAt", "desc"));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const list = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data()
-      }));
-      setInvoices(list);
-    });
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const list = snapshot.docs.map((d) => ({
+          id: d.id,
+          ...d.data()
+        }));
+        setInvoices(list);
+      },
+      (error) => {
+        console.error("خطأ في قراءة الفواتير:", error);
+      }
+    );
     return () => unsubscribe();
   }, []);
 
   // إضافة منتج جديد للمخزون
   const handleAddProduct = async (e) => {
     e.preventDefault();
-    if (!name || !costPrice || !sellPrice || !stock) return;
-    if (Number(stock) <= 0) {
+    const trimmedName = name.trim();
+    const cost = Number(costPrice);
+    const sell = Number(sellPrice);
+    const qty = Number(stock);
+
+    if (!trimmedName || costPrice === "" || sellPrice === "" || stock === "") return;
+    if (Number.isNaN(cost) || Number.isNaN(sell) || cost < 0 || sell < 0) {
+      alert("تأكد من إدخال أسعار صحيحة غير سالبة.");
+      return;
+    }
+    if (Number.isNaN(qty) || qty <= 0) {
       alert("الكمية يجب أن تكون أكبر من صفر!");
       return;
     }
 
-    await addDoc(collection(db, "products"), {
-      name: name.trim(),
-      size: size.trim() || "موحد",
-      costPrice: Number(costPrice),
-      sellPrice: Number(sellPrice),
-      stock: Number(stock),
-      createdAt: serverTimestamp()
-    });
+    setAddingProduct(true);
+    try {
+      await addDoc(collection(db, "products"), {
+        name: trimmedName,
+        size: size.trim() || "موحد",
+        costPrice: cost,
+        sellPrice: sell,
+        stock: qty,
+        createdAt: serverTimestamp()
+      });
 
-    setName("");
-    setSize("");
-    setCostPrice("");
-    setSellPrice("");
-    setStock("");
+      setName("");
+      setSize("");
+      setCostPrice("");
+      setSellPrice("");
+      setStock("");
+    } catch (error) {
+      console.error("خطأ أثناء إضافة المنتج:", error);
+      alert(`تعذر حفظ المنتج: ${error?.message || "تحقق من اتصال Firestore"}`);
+    } finally {
+      setAddingProduct(false);
+    }
   };
 
   // بدء تعديل منتج
@@ -166,7 +199,7 @@ export default function App() {
 
   // إضافة صنف إلى سلة الفاتورة الحالية
   const handleAddToCart = () => {
-    if (!selectedProductId || sellQty <= 0) return;
+    if (!selectedProductId || Number(sellQty) <= 0) return;
     const product = products.find((p) => p.id === selectedProductId);
     if (!product) return;
 
@@ -201,12 +234,10 @@ export default function App() {
     setSellQty(1);
   };
 
-  // حذف صنف من الفاتورة قبل الاعتماد
   const removeFromCart = (id) => {
     setCart(cart.filter((item) => item.id !== id));
   };
 
-  // حساب إجماليات الفاتورة الحالية
   const cartTotalRevenue = cart.reduce((sum, item) => sum + item.sellPrice * item.qty, 0);
   const cartTotalCost = cart.reduce((sum, item) => sum + item.costPrice * item.qty, 0);
   const cartTotalProfit = cartTotalRevenue - cartTotalCost;
@@ -237,18 +268,18 @@ export default function App() {
         createdAt: serverTimestamp()
       });
 
-      cart.forEach((item) => {
+      for (const item of cart) {
         const productRef = doc(db, "products", item.id);
-        const remainingStock = Number(item.currentStock) - Number(item.qty);
+        const snap = await getDoc(productRef);
+        const latestStock = snap.exists() ? Number(snap.data().stock || 0) : Number(item.currentStock || 0);
+        const remainingStock = latestStock - Number(item.qty);
 
         if (remainingStock <= 0) {
           batch.delete(productRef);
         } else {
-          batch.update(productRef, {
-            stock: remainingStock
-          });
+          batch.update(productRef, { stock: remainingStock });
         }
-      });
+      }
 
       await batch.commit();
 
@@ -280,9 +311,7 @@ export default function App() {
 
         if (productSnap.exists()) {
           const currentStock = Number(productSnap.data().stock || 0);
-          batch.update(productRef, {
-            stock: currentStock + qtyToRestore
-          });
+          batch.update(productRef, { stock: currentStock + qtyToRestore });
         } else if (qtyToRestore > 0) {
           batch.set(productRef, {
             name: item.name || "منتج مسترجع",
@@ -295,9 +324,7 @@ export default function App() {
         }
       }
 
-      const invoiceRef = doc(db, "invoices", invoice.id);
-      batch.delete(invoiceRef);
-
+      batch.delete(doc(db, "invoices", invoice.id));
       await batch.commit();
       alert("تم حذف الفاتورة وإرجاع الكميات إلى المخزون بنجاح!");
     } catch (error) {
@@ -308,17 +335,22 @@ export default function App() {
     }
   };
 
-  // حسابات لوحة الملخص العام
   const totalStockValueCost = products.reduce((sum, p) => sum + Number(p.costPrice || 0) * Number(p.stock || 0), 0);
   const totalStockPieces = products.reduce((sum, p) => sum + Number(p.stock || 0), 0);
   const overallSales = invoices.reduce((sum, inv) => sum + Number(inv.totalRevenue || 0), 0);
   const overallProfit = invoices.reduce((sum, inv) => sum + Number(inv.netProfit || 0), 0);
 
   return (
-    <div dir="rtl" style={{ fontFamily: "Segoe UI, Tahoma, sans-serif", maxWidth: "1150px", margin: "0 auto", padding: "20px", backgroundColor: "#f8fafc", color: "#1e293b" }}>
+    <div dir="rtl" style={{ fontFamily: "Cairo, Segoe UI, Tahoma, sans-serif", maxWidth: "1150px", margin: "0 auto", padding: "20px", backgroundColor: "#f8fafc", color: "#1e293b" }}>
       <h1 style={{ textAlign: "center", color: "#0f172a", marginBottom: "24px" }}>
         نظام إدارة المخزون والفواتير — قطن مصري
       </h1>
+
+      {syncError && (
+        <div style={{ backgroundColor: "#fef2f2", color: "#b91c1c", border: "1px solid #fecaca", padding: "12px 16px", borderRadius: "8px", marginBottom: "20px", fontWeight: "bold" }}>
+          {syncError}
+        </div>
+      )}
 
       {/* بطاقات الملخص المالي والمخزني */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "15px", marginBottom: "30px" }}>
@@ -340,7 +372,7 @@ export default function App() {
         </div>
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "20px", marginBottom: "30px" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: "20px", marginBottom: "30px" }}>
         {/* 1. إضافة منتج للمخزون */}
         <div style={sectionStyle}>
           <h2 style={sectionTitle}>1. إضافة بضاعة للمخزون</h2>
@@ -348,11 +380,13 @@ export default function App() {
             <input type="text" placeholder="اسم المنتج (مثال: ترينج قطن ميلتون)" value={name} onChange={(e) => setName(e.target.value)} style={inputStyle} required />
             <input type="text" placeholder="المقاس (مثال: L / XL)" value={size} onChange={(e) => setSize(e.target.value)} style={inputStyle} />
             <div style={{ display: "flex", gap: "10px" }}>
-              <input type="number" placeholder="سعر التكلفة (ج.م)" value={costPrice} onChange={(e) => setCostPrice(e.target.value)} style={inputStyle} required />
-              <input type="number" placeholder="سعر البيع (ج.م)" value={sellPrice} onChange={(e) => setSellPrice(e.target.value)} style={inputStyle} required />
+              <input type="number" min="0" placeholder="سعر التكلفة (ج.م)" value={costPrice} onChange={(e) => setCostPrice(e.target.value)} style={inputStyle} required />
+              <input type="number" min="0" placeholder="سعر البيع (ج.م)" value={sellPrice} onChange={(e) => setSellPrice(e.target.value)} style={inputStyle} required />
             </div>
-            <input type="number" placeholder="الكمية المضافة" value={stock} onChange={(e) => setStock(e.target.value)} style={inputStyle} required />
-            <button type="submit" style={primaryBtn}>+ إضافة للمخزون</button>
+            <input type="number" min="1" placeholder="الكمية المضافة" value={stock} onChange={(e) => setStock(e.target.value)} style={inputStyle} required />
+            <button type="submit" disabled={addingProduct} style={primaryBtn}>
+              {addingProduct ? "جاري الإضافة..." : "+ إضافة للمخزون"}
+            </button>
           </form>
         </div>
 
@@ -419,7 +453,7 @@ export default function App() {
         </div>
       </div>
 
-      {/* 3. المخزون المتاح حالياً مع التعديل والحذف */}
+      {/* 3. المخزون المتاح حالياً */}
       <div style={{ ...sectionStyle, marginBottom: "30px", overflowX: "auto" }}>
         <h2 style={sectionTitle}>3. المخزون المتاح حالياً (تعديل وحذف المنتجات + حذف المنتهي تلقائياً)</h2>
         {products.length === 0 ? (
@@ -443,108 +477,33 @@ export default function App() {
                 return (
                   <tr key={p.id} style={{ borderBottom: "1px solid #e2e8f0" }}>
                     <td style={tdStyle}>
-                      {isEditing ? (
-                        <input
-                          type="text"
-                          value={editName}
-                          onChange={(e) => setEditName(e.target.value)}
-                          style={inlineInputStyle}
-                        />
-                      ) : (
-                        p.name
-                      )}
+                      {isEditing ? <input type="text" value={editName} onChange={(e) => setEditName(e.target.value)} style={inlineInputStyle} /> : p.name}
                     </td>
                     <td style={tdStyle}>
-                      {isEditing ? (
-                        <input
-                          type="text"
-                          value={editSize}
-                          onChange={(e) => setEditSize(e.target.value)}
-                          style={{ ...inlineInputStyle, width: "85px" }}
-                        />
-                      ) : (
-                        p.size
-                      )}
+                      {isEditing ? <input type="text" value={editSize} onChange={(e) => setEditSize(e.target.value)} style={{ ...inlineInputStyle, width: "85px" }} /> : p.size}
                     </td>
                     <td style={tdStyle}>
-                      {isEditing ? (
-                        <input
-                          type="number"
-                          value={editCostPrice}
-                          onChange={(e) => setEditCostPrice(e.target.value)}
-                          style={{ ...inlineInputStyle, width: "85px" }}
-                        />
-                      ) : (
-                        `${p.costPrice} ج.م`
-                      )}
+                      {isEditing ? <input type="number" value={editCostPrice} onChange={(e) => setEditCostPrice(e.target.value)} style={{ ...inlineInputStyle, width: "85px" }} /> : `${p.costPrice} ج.م`}
                     </td>
                     <td style={tdStyle}>
-                      {isEditing ? (
-                        <input
-                          type="number"
-                          value={editSellPrice}
-                          onChange={(e) => setEditSellPrice(e.target.value)}
-                          style={{ ...inlineInputStyle, width: "85px" }}
-                        />
-                      ) : (
-                        `${p.sellPrice} ج.م`
-                      )}
+                      {isEditing ? <input type="number" value={editSellPrice} onChange={(e) => setEditSellPrice(e.target.value)} style={{ ...inlineInputStyle, width: "85px" }} /> : `${p.sellPrice} ج.م`}
                     </td>
                     <td style={{ ...tdStyle, color: "#16a34a" }}>
-                      {isEditing
-                        ? `${Number(editSellPrice || 0) - Number(editCostPrice || 0)} ج.م`
-                        : `${p.sellPrice - p.costPrice} ج.م`}
+                      {isEditing ? `${Number(editSellPrice || 0) - Number(editCostPrice || 0)} ج.م` : `${p.sellPrice - p.costPrice} ج.م`}
                     </td>
                     <td style={{ ...tdStyle, fontWeight: "bold", color: p.stock <= 3 ? "#ea580c" : "#0f172a" }}>
-                      {isEditing ? (
-                        <input
-                          type="number"
-                          value={editStock}
-                          onChange={(e) => setEditStock(e.target.value)}
-                          style={{ ...inlineInputStyle, width: "75px" }}
-                        />
-                      ) : (
-                        `${p.stock} قطعة`
-                      )}
+                      {isEditing ? <input type="number" value={editStock} onChange={(e) => setEditStock(e.target.value)} style={{ ...inlineInputStyle, width: "75px" }} /> : `${p.stock} قطعة`}
                     </td>
                     <td style={{ ...tdStyle, whiteSpace: "nowrap" }}>
                       {isEditing ? (
                         <div style={{ display: "flex", gap: "6px" }}>
-                          <button
-                            type="button"
-                            onClick={() => handleSaveProductEdit(p.id)}
-                            disabled={loading}
-                            style={saveSmallBtn}
-                          >
-                            حفظ
-                          </button>
-                          <button
-                            type="button"
-                            onClick={cancelEditingProduct}
-                            disabled={loading}
-                            style={cancelSmallBtn}
-                          >
-                            إلغاء
-                          </button>
+                          <button type="button" onClick={() => handleSaveProductEdit(p.id)} disabled={loading} style={saveSmallBtn}>حفظ</button>
+                          <button type="button" onClick={cancelEditingProduct} disabled={loading} style={cancelSmallBtn}>إلغاء</button>
                         </div>
                       ) : (
                         <div style={{ display: "flex", gap: "6px" }}>
-                          <button
-                            type="button"
-                            onClick={() => startEditingProduct(p)}
-                            disabled={loading}
-                            style={editSmallBtn}
-                          >
-                            تعديل
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteProduct(p)}
-                            disabled={loading}
-                            style={deleteBtn}
-                          >
-                            حذف
-                          </button>
+                          <button type="button" onClick={() => startEditingProduct(p)} disabled={loading} style={editSmallBtn}>تعديل</button>
+                          <button type="button" onClick={() => handleDeleteProduct(p)} disabled={loading} style={deleteBtn}>حذف</button>
                         </div>
                       )}
                     </td>
@@ -586,14 +545,7 @@ export default function App() {
                   <td style={tdStyle}>{inv.totalCost} ج.م</td>
                   <td style={{ ...tdStyle, color: "#16a34a", fontWeight: "bold" }}>+{inv.netProfit} ج.م</td>
                   <td style={tdStyle}>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteInvoice(inv)}
-                      disabled={loading}
-                      style={deleteBtn}
-                    >
-                      حذف الفاتورة
-                    </button>
+                    <button type="button" onClick={() => handleDeleteInvoice(inv)} disabled={loading} style={deleteBtn}>حذف الفاتورة</button>
                   </td>
                 </tr>
               ))}
