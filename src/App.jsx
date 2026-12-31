@@ -1,5 +1,10 @@
 import React, { useState, useEffect } from "react";
-import { db } from "./firebase";
+import { db, auth } from "./firebase";
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signOut
+} from "firebase/auth";
 import {
   collection,
   addDoc,
@@ -15,6 +20,15 @@ import {
 } from "firebase/firestore";
 
 export default function App() {
+  // حالة المصادقة
+  const [user, setUser] = useState(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginError, setLoginError] = useState("");
+  const [loggingIn, setLoggingIn] = useState(false);
+
+  // بيانات النظام
   const [products, setProducts] = useState([]);
   const [invoices, setInvoices] = useState([]);
   const [syncError, setSyncError] = useState("");
@@ -42,8 +56,24 @@ export default function App() {
   const [cart, setCart] = useState([]);
   const [loading, setLoading] = useState(false);
 
-  // 1. الاستماع اللحظي للمنتجات في المخزون
+  // مراقبة حالة المستخدم
   useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setAuthChecking(false);
+      if (!currentUser) {
+        setProducts([]);
+        setInvoices([]);
+        setCart([]);
+        setSyncError("");
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // 1. الاستماع اللحظي للمنتجات (بعد تسجيل الدخول فقط)
+  useEffect(() => {
+    if (!user) return;
     const q = query(collection(db, "products"), orderBy("createdAt", "desc"));
     const unsubscribe = onSnapshot(
       q,
@@ -57,14 +87,15 @@ export default function App() {
       },
       (error) => {
         console.error("خطأ في قراءة المنتجات:", error);
-        setSyncError("تعذر مزامنة المنتجات مع Firestore. راجع الإعدادات والصلاحيات.");
+        setSyncError("تعذر مزامنة المنتجات مع Firestore. تأكد من صلاحيات الحساب.");
       }
     );
     return () => unsubscribe();
-  }, []);
+  }, [user]);
 
-  // 2. الاستماع اللحظي للفواتير المسجلة
+  // 2. الاستماع اللحظي للفواتير (بعد تسجيل الدخول فقط)
   useEffect(() => {
+    if (!user) return;
     const q = query(collection(db, "invoices"), orderBy("createdAt", "desc"));
     const unsubscribe = onSnapshot(
       q,
@@ -80,7 +111,30 @@ export default function App() {
       }
     );
     return () => unsubscribe();
-  }, []);
+  }, [user]);
+
+  const handleLogin = async (e) => {
+    e.preventDefault();
+    setLoginError("");
+    setLoggingIn(true);
+    try {
+      await signInWithEmailAndPassword(auth, loginEmail.trim(), loginPassword);
+      setLoginPassword("");
+    } catch (error) {
+      console.error("خطأ تسجيل الدخول:", error);
+      setLoginError("بيانات الدخول غير صحيحة أو الحساب غير مفعّل في Firebase Auth.");
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await signOut(auth);
+    } catch (error) {
+      console.error("خطأ تسجيل الخروج:", error);
+    }
+  };
 
   // إضافة منتج جديد للمخزون
   const handleAddProduct = async (e) => {
@@ -134,7 +188,6 @@ export default function App() {
     setEditStock(product.stock ?? 0);
   };
 
-  // إلغاء التعديل
   const cancelEditingProduct = () => {
     setEditingProductId(null);
     setEditName("");
@@ -144,7 +197,6 @@ export default function App() {
     setEditStock("");
   };
 
-  // حفظ تعديل المنتج في Firestore (أو حذفه إذا جعل المستخدم الرصيد 0 أو أقل)
   const handleSaveProductEdit = async (productId) => {
     if (!editName.trim() || editCostPrice === "" || editSellPrice === "" || editStock === "") {
       alert("يرجى استكمال جميع بيانات المنتج قبل الحفظ.");
@@ -178,7 +230,6 @@ export default function App() {
     }
   };
 
-  // حذف منتج يدوياً من المخزون
   const handleDeleteProduct = async (product) => {
     if (!product?.id) return;
     setLoading(true);
@@ -197,7 +248,6 @@ export default function App() {
     }
   };
 
-  // إضافة صنف إلى سلة الفاتورة الحالية
   const handleAddToCart = () => {
     if (!selectedProductId || Number(sellQty) <= 0) return;
     const product = products.find((p) => p.id === selectedProductId);
@@ -242,7 +292,6 @@ export default function App() {
   const cartTotalCost = cart.reduce((sum, item) => sum + item.costPrice * item.qty, 0);
   const cartTotalProfit = cartTotalRevenue - cartTotalCost;
 
-  // 3. اعتماد الفاتورة + خصم المخزون + مسح المنتهي تلقائياً
   const handleCompleteInvoice = async () => {
     if (cart.length === 0) return;
     setLoading(true);
@@ -295,7 +344,6 @@ export default function App() {
     }
   };
 
-  // 4. حذف فاتورة + إرجاع الكميات المباعة إلى المخزون تلقائياً
   const handleDeleteInvoice = async (invoice) => {
     if (!invoice || !invoice.id) return;
     setLoading(true);
@@ -335,6 +383,53 @@ export default function App() {
     }
   };
 
+  if (authChecking) {
+    return (
+      <div dir="rtl" style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "Cairo, Segoe UI, Tahoma, sans-serif" }}>
+        جاري التحقق من الجلسة...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div dir="rtl" style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", backgroundColor: "#f8fafc", padding: "20px", fontFamily: "Cairo, Segoe UI, Tahoma, sans-serif" }}>
+        <form onSubmit={handleLogin} style={{ ...sectionStyle, width: "100%", maxWidth: "400px", display: "flex", flexDirection: "column", gap: "12px" }}>
+          <h1 style={{ margin: 0, fontSize: "20px", textAlign: "center", color: "#0f172a" }}>
+            تسجيل الدخول — قطن مصري
+          </h1>
+          <p style={{ margin: 0, fontSize: "13px", color: "#64748b", textAlign: "center" }}>
+            أدخل حساب الإدارة المفعّل في Firebase Authentication
+          </p>
+          {loginError && (
+            <div style={{ backgroundColor: "#fef2f2", color: "#b91c1c", border: "1px solid #fecaca", padding: "10px", borderRadius: "6px", fontSize: "13px" }}>
+              {loginError}
+            </div>
+          )}
+          <input
+            type="email"
+            placeholder="البريد الإلكتروني"
+            value={loginEmail}
+            onChange={(e) => setLoginEmail(e.target.value)}
+            style={inputStyle}
+            required
+          />
+          <input
+            type="password"
+            placeholder="كلمة المرور"
+            value={loginPassword}
+            onChange={(e) => setLoginPassword(e.target.value)}
+            style={inputStyle}
+            required
+          />
+          <button type="submit" disabled={loggingIn} style={primaryBtn}>
+            {loggingIn ? "جاري الدخول..." : "دخول"}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   const totalStockValueCost = products.reduce((sum, p) => sum + Number(p.costPrice || 0) * Number(p.stock || 0), 0);
   const totalStockPieces = products.reduce((sum, p) => sum + Number(p.stock || 0), 0);
   const overallSales = invoices.reduce((sum, inv) => sum + Number(inv.totalRevenue || 0), 0);
@@ -342,9 +437,17 @@ export default function App() {
 
   return (
     <div dir="rtl" style={{ fontFamily: "Cairo, Segoe UI, Tahoma, sans-serif", maxWidth: "1150px", margin: "0 auto", padding: "20px", backgroundColor: "#f8fafc", color: "#1e293b" }}>
-      <h1 style={{ textAlign: "center", color: "#0f172a", marginBottom: "24px" }}>
-        نظام إدارة المخزون والفواتير — قطن مصري
-      </h1>
+      <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: "12px", marginBottom: "24px" }}>
+        <h1 style={{ color: "#0f172a", margin: 0 }}>
+          نظام إدارة المخزون والفواتير — قطن مصري
+        </h1>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+          <span style={{ fontSize: "13px", color: "#475569" }}>{user.email}</span>
+          <button type="button" onClick={handleLogout} style={cancelSmallBtn}>
+            تسجيل الخروج
+          </button>
+        </div>
+      </div>
 
       {syncError && (
         <div style={{ backgroundColor: "#fef2f2", color: "#b91c1c", border: "1px solid #fecaca", padding: "12px 16px", borderRadius: "8px", marginBottom: "20px", fontWeight: "bold" }}>
@@ -474,6 +577,9 @@ export default function App() {
             <tbody>
               {products.map((p) => {
                 const isEditing = editingProductId === p.id;
+                const costVal = Number(p.costPrice ?? 0);
+                const sellVal = Number(p.sellPrice ?? 0);
+                const stockVal = Number(p.stock ?? 0);
                 return (
                   <tr key={p.id} style={{ borderBottom: "1px solid #e2e8f0" }}>
                     <td style={tdStyle}>
@@ -483,16 +589,16 @@ export default function App() {
                       {isEditing ? <input type="text" value={editSize} onChange={(e) => setEditSize(e.target.value)} style={{ ...inlineInputStyle, width: "85px" }} /> : p.size}
                     </td>
                     <td style={tdStyle}>
-                      {isEditing ? <input type="number" value={editCostPrice} onChange={(e) => setEditCostPrice(e.target.value)} style={{ ...inlineInputStyle, width: "85px" }} /> : `${p.costPrice} ج.م`}
+                      {isEditing ? <input type="number" value={editCostPrice} onChange={(e) => setEditCostPrice(e.target.value)} style={{ ...inlineInputStyle, width: "85px" }} /> : `${costVal} ج.م`}
                     </td>
                     <td style={tdStyle}>
-                      {isEditing ? <input type="number" value={editSellPrice} onChange={(e) => setEditSellPrice(e.target.value)} style={{ ...inlineInputStyle, width: "85px" }} /> : `${p.sellPrice} ج.م`}
+                      {isEditing ? <input type="number" value={editSellPrice} onChange={(e) => setEditSellPrice(e.target.value)} style={{ ...inlineInputStyle, width: "85px" }} /> : `${sellVal} ج.م`}
                     </td>
                     <td style={{ ...tdStyle, color: "#16a34a" }}>
-                      {isEditing ? `${Number(editSellPrice || 0) - Number(editCostPrice || 0)} ج.م` : `${p.sellPrice - p.costPrice} ج.م`}
+                      {isEditing ? `${Number(editSellPrice || 0) - Number(editCostPrice || 0)} ج.م` : `${sellVal - costVal} ج.م`}
                     </td>
-                    <td style={{ ...tdStyle, fontWeight: "bold", color: p.stock <= 3 ? "#ea580c" : "#0f172a" }}>
-                      {isEditing ? <input type="number" value={editStock} onChange={(e) => setEditStock(e.target.value)} style={{ ...inlineInputStyle, width: "75px" }} /> : `${p.stock} قطعة`}
+                    <td style={{ ...tdStyle, fontWeight: "bold", color: stockVal <= 3 ? "#ea580c" : "#0f172a" }}>
+                      {isEditing ? <input type="number" value={editStock} onChange={(e) => setEditStock(e.target.value)} style={{ ...inlineInputStyle, width: "75px" }} /> : `${stockVal} قطعة`}
                     </td>
                     <td style={{ ...tdStyle, whiteSpace: "nowrap" }}>
                       {isEditing ? (
@@ -541,9 +647,9 @@ export default function App() {
                       <div key={idx}>{i.name} ({i.size}) × {i.qty}</div>
                     ))}
                   </td>
-                  <td style={{ ...tdStyle, fontWeight: "bold" }}>{inv.totalRevenue} ج.م</td>
-                  <td style={tdStyle}>{inv.totalCost} ج.م</td>
-                  <td style={{ ...tdStyle, color: "#16a34a", fontWeight: "bold" }}>+{inv.netProfit} ج.م</td>
+                  <td style={{ ...tdStyle, fontWeight: "bold" }}>{Number(inv.totalRevenue || 0)} ج.م</td>
+                  <td style={tdStyle}>{Number(inv.totalCost || 0)} ج.م</td>
+                  <td style={{ ...tdStyle, color: "#16a34a", fontWeight: "bold" }}>+{Number(inv.netProfit || 0)} ج.م</td>
                   <td style={tdStyle}>
                     <button type="button" onClick={() => handleDeleteInvoice(inv)} disabled={loading} style={deleteBtn}>حذف الفاتورة</button>
                   </td>
